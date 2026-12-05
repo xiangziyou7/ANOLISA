@@ -425,24 +425,24 @@ export default {
     };
     const stateKey = (context: CallContext): string =>
       `${context.sessionId}\0${context.toolCallId}`;
-    const pruneStates = (): void => {
+    const pruneExpiredStates = (): void => {
       const cutoff = Date.now() - OPTIMIZATION_STATE_TTL_MS;
       for (const [key, state] of callStates) {
         if (state.createdAt <= cutoff) callStates.delete(key);
-      }
-      while (callStates.size >= OPTIMIZATION_STATE_MAX_ENTRIES) {
-        const oldest = callStates.keys().next().value as string;
-        callStates.delete(oldest);
       }
     };
     const rememberState = (
       context: CallContext,
       patch: Partial<CallState>,
     ): void => {
-      pruneStates();
+      pruneExpiredStates();
       const key = stateKey(context);
       const previous = callStates.get(key);
       callStates.delete(key);
+      while (callStates.size >= OPTIMIZATION_STATE_MAX_ENTRIES) {
+        const oldest = callStates.keys().next().value as string;
+        callStates.delete(oldest);
+      }
       callStates.set(key, {
         optimization: "none",
         ...previous,

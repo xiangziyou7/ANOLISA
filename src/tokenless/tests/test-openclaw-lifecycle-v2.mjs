@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import fs from "node:fs";
 import {
   chmodSync,
   existsSync,
@@ -9,8 +11,9 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { after, beforeEach, test } from "node:test";
 
@@ -94,7 +97,24 @@ writeFileSync(
 chmodSync(fakeTokenless, 0o755);
 
 process.env.HOME = sandbox;
-process.env.PATH = `${fakeBinDir}:${originalPath || ""}`;
+process.env.PATH = [fakeBinDir, originalPath || ""].join(delimiter);
+
+const originalExecFileSync = childProcess.execFileSync;
+const originalStatSync = fs.statSync;
+if (process.platform === "win32") {
+  // Windows cannot execute the shebang fixture directly or set its POSIX mode.
+  const isFixture = (path) => typeof path === "string" &&
+    path.startsWith(sandbox + sep) && basename(path) === "tokenless";
+  childProcess.execFileSync = (file, args, options) => isFixture(file)
+    ? originalExecFileSync(process.execPath, [file, ...args], options)
+    : originalExecFileSync(file, args, options);
+  fs.statSync = (path, ...args) => {
+    const stats = originalStatSync(path, ...args);
+    if (isFixture(path) && stats.isFile()) stats.mode |= 0o111;
+    return stats;
+  };
+  syncBuiltinESMExports();
+}
 
 const pluginPath = resolve(
   testDir,
@@ -175,6 +195,11 @@ beforeEach(() => {
 });
 
 after(() => {
+  if (process.platform === "win32") {
+    childProcess.execFileSync = originalExecFileSync;
+    fs.statSync = originalStatSync;
+    syncBuiltinESMExports();
+  }
   if (originalHome === undefined) delete process.env.HOME;
   else process.env.HOME = originalHome;
   if (originalPath === undefined) delete process.env.PATH;
@@ -348,15 +373,21 @@ test("plugin reads lifecycle switches from OpenClaw pluginConfig", () => {
   ]);
 });
 
-test("binary discovery skips searchable directories and follows executable symlinks", async () => {
+test("binary discovery skips searchable directories and follows executable symlinks", async (t) => {
   const shadow = join(sandbox, "path-shadow");
   const binaries = join(sandbox, "path-symlinks");
   mkdirSync(join(shadow, "tokenless"), { recursive: true });
   mkdirSync(binaries);
-  symlinkSync(fakeTokenless, join(binaries, "tokenless"));
+  try {
+    symlinkSync(fakeTokenless, join(binaries, "tokenless"));
+  } catch (error) {
+    if (process.platform !== "win32" || error.code !== "EPERM") throw error;
+    t.skip("Creating symlinks requires additional privileges on this Windows host");
+    return;
+  }
   const previousPath = process.env.PATH;
   try {
-    process.env.PATH = `${shadow}:${binaries}:${previousPath}`;
+    process.env.PATH = [shadow, binaries, previousPath].join(delimiter);
     const freshUrl = pathToFileURL(pluginPath);
     freshUrl.searchParams.set("binary-discovery", "directory-shadow");
     const { default: freshPlugin } = await import(freshUrl.href);
@@ -963,4 +994,47 @@ test("stale optimization state is pruned on the next rewrite", () => {
   rmSync(requestLog, { force: true });
   postTool("exec", "call-old", "old output", { sessionId: "session-ttl" });
   assert.equal(requests()[0].request.input.output_optimization, "none");
+});
+
+function rememberShellCalls(first, end, context) {
+  for (let i = first; i < end; i += 1) {
+    beforeToolCall(
+      { toolName: "bash", toolCallId: String(i), params: { command: `echo ${i}` } },
+      context,
+    );
+  }
+}
+
+test("updating a call at capacity preserves the oldest entry", () => {
+  const context = { sessionId: "capacity-update" };
+  rewrite("git status", { ...context, toolCallId: "0" });
+  rememberShellCalls(1, 1024, context);
+  assert.ok(rewrite("git log", { ...context, toolCallId: "1023" }));
+
+  postTool("exec", "0", "oldest output", context);
+  postTool("exec", "1023", "updated output", context);
+  sessionEnd(context);
+
+  const posts = requests().filter(({ request }) => request.operation === "post_tool");
+  assert.equal(posts.length, 2);
+  assert.equal(posts[0].request.input.output_optimization, "rtk");
+  assert.equal(posts[1].request.input.output_optimization, "rtk");
+  assert.equal(posts[1].request.input.command, "/mock/rtk git log");
+});
+
+test("inserting the 1025th distinct call evicts only the oldest entry", () => {
+  const context = { sessionId: "capacity-insert" };
+  rewrite("git status", { ...context, toolCallId: "0" });
+  rewrite("git diff", { ...context, toolCallId: "1" });
+  rememberShellCalls(2, 1024, context);
+  assert.ok(rewrite("git log", { ...context, toolCallId: "1024" }));
+
+  for (const id of ["0", "1", "1024"]) postTool("exec", id, "output", context);
+  sessionEnd(context);
+
+  const posts = requests().filter(({ request }) => request.operation === "post_tool");
+  assert.deepEqual(
+    posts.map(({ request }) => request.input.output_optimization),
+    ["none", "rtk", "rtk"],
+  );
 });
