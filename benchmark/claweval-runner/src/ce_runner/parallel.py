@@ -16,18 +16,15 @@
 
 from __future__ import annotations
 
-import json
 import os
-import re
 import subprocess
 import time
 from pathlib import Path
 
 import httpx
 
-from ._common import (_PYTHON, init_config_defaults, is_sandbox_task,
-                       load_task_yaml, log)
-from .tool_injector import ToolInjector
+from ce_runner._common import _PYTHON, load_task_yaml, log
+from ce_runner.tool_injector import ToolInjector
 
 PORT_STRIDE = 50  # port gap between adjacent worker slots
 
@@ -55,8 +52,11 @@ def setup_parallel_workers(
     )
 
 
-def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: int):
+def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: int) -> None:
     """Start mock services for a task with the given port offset."""
+    # Package initialization imports parallel before `python -m` runs the bridge.
+    from ce_runner.mcp_mock_services import _shift_url
+
     task = load_task_yaml(task_yaml)
     project_root = os.path.abspath(os.path.join(task_dir, "..", ".."))
     services = task.get("services", [])
@@ -64,16 +64,8 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
     for svc in services:
         name = svc["name"]
         port = svc["port"] + port_offset
-        health_check = svc.get("health_check", "")
+        health_check = _shift_url(svc.get("health_check", ""), port_offset)
         health_method = svc.get("health_check_method", "POST")
-
-        # Apply port offset to health_check URL
-        if health_check and port_offset:
-            health_check = re.sub(
-                r"localhost:(\d+)",
-                lambda m: f"localhost:{int(m.group(1)) + port_offset}",
-                health_check,
-            )
 
         # Check if already running
         try:
@@ -133,18 +125,14 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
             )
 
 
-def reset_services_with_offset(task_yaml: str, port_offset: int):
+def reset_services_with_offset(task_yaml: str, port_offset: int) -> None:
     """Reset services for a task with port offset."""
+    from ce_runner.mcp_mock_services import _shift_url
+
     task = load_task_yaml(task_yaml)
     for svc in task.get("services", []):
         name = svc["name"]
-        reset_ep = svc.get("reset_endpoint", "")
-        if reset_ep and port_offset:
-            reset_ep = re.sub(
-                r"localhost:(\d+)",
-                lambda m: f"localhost:{int(m.group(1)) + port_offset}",
-                reset_ep,
-            )
+        reset_ep = _shift_url(svc.get("reset_endpoint", ""), port_offset)
         if reset_ep:
             try:
                 r = httpx.post(reset_ep, json={}, timeout=5)
@@ -159,7 +147,7 @@ def reset_services_with_offset(task_yaml: str, port_offset: int):
                 log(f"  [WARNING] reset {name} failed: {exc}")
 
 
-def cleanup_parallel_workers(config_path: str, setup_info: dict, skip_dirs: bool = False):
+def cleanup_parallel_workers(config_path: str, setup_info: dict, skip_dirs: bool = False) -> None:
     """Remove worker agents, MCP servers, and stop sandbox containers."""
     injector = ToolInjector(config_path)
     injector.cleanup_parallel(setup_info, skip_dirs=skip_dirs)

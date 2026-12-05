@@ -31,13 +31,12 @@ import json
 import os
 import subprocess
 import sys
-import time
 import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
-from http.server import HTTPServer, BaseHTTPRequestHandler
-
-import re
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -49,14 +48,26 @@ except ImportError:
 
 
 def _shift_url(url: str, offset: int) -> str:
-    """Replace localhost:<port> with localhost:<port+offset>."""
-    if offset == 0:
+    """Offset explicit ports on loopback endpoints."""
+    if not url or not offset:
         return url
-    return re.sub(
-        r"localhost:(\d+)",
-        lambda m: f"localhost:{int(m.group(1)) + offset}",
-        url,
-    )
+    try:
+        parsed = urlsplit(url)
+        if parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
+            return url
+        port = parsed.port
+    except ValueError:
+        # Let the caller's HTTP error handling report malformed endpoints.
+        return url
+    if port is None:
+        return url
+    # Keep the original spelling of the path, query and fragment, even when empty.
+    prefix, separator, rest = url.partition("//")
+    if not rest.startswith(parsed.netloc):
+        return url
+    host = parsed.netloc.rsplit(":", 1)[0]
+    tail = rest[len(parsed.netloc) :]
+    return f"{prefix}{separator}{host}:{port + offset}{tail}"
 
 
 class MockServiceManager:
@@ -283,7 +294,7 @@ class AuditHTTPServer:
                     else:
                         self._send_json(404, {"error": "not found"})
 
-            def do_POST(self):
+            def do_POST(self) -> None:
                 if self.path == "/reset":
                     manager.reset_all()
                     self._send_json(200, {"status": "reset"})
@@ -296,7 +307,10 @@ class AuditHTTPServer:
                         for svc in manager.services:
                             if svc["name"] == svc_name and svc.get("reset_endpoint"):
                                 try:
-                                    httpx.post(svc["reset_endpoint"], timeout=5)
+                                    endpoint = _shift_url(
+                                        svc["reset_endpoint"], manager.port_offset
+                                    )
+                                    httpx.post(endpoint, timeout=5)
                                 except Exception:
                                     pass
                         manager._audit_log.clear()
@@ -440,7 +454,7 @@ def main():
         handler.__doc__ = f"{desc}\n\nEndpoint: {method} {url}"
 
         # Register the tool
-        registered = mcp.tool(
+        mcp.tool(
             name=name,
             description=f"{desc} ({method} {url})",
         )(handler)
