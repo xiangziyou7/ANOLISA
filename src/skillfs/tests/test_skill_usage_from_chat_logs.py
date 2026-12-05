@@ -9,12 +9,18 @@ Empty functionCall records must remain skipped rather than counted as
 unnamed tools.
 """
 
+import io
 import json
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
+from collections import Counter
+from collections.abc import Iterator
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT = (
     Path(__file__).resolve().parents[1]
@@ -54,6 +60,7 @@ class ChatLogsTestCase(unittest.TestCase):
             capture_output=True,
             text=True,
             timeout=60,
+            check=False,
         )
 
 
@@ -126,6 +133,72 @@ class TestMalformedEntries(ChatLogsTestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr[-400:])
         self.assertIn("1 tool calls total", proc.stdout)
         self.assertIn("after: 1", proc.stdout)
+
+
+class TestChatLogCounting(ChatLogsTestCase):
+    def test_vanished_log_does_not_stop_remaining_sessions(self) -> None:
+        self.write_log([event([skill_call("web")])])
+        last = self.log.with_name("last.jsonl")
+        last.write_text(event([skill_call("web")]) + "\n", encoding="utf-8")
+        gone = self.log.with_name("gone.jsonl")
+        main = runpy.run_path(str(SCRIPT))["main"]
+        stdout, stderr = io.StringIO(), io.StringIO()
+
+        with (
+            patch.dict(main.__globals__, iter_chat_files=lambda _: [self.log, gone, last]),
+            patch.object(sys, "argv", [str(SCRIPT), "--logs-dir", str(self.logs_dir)]),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            main()
+
+        self.assertIn("Analyzed 2 chat sessions", stdout.getvalue())
+        self.assertIn("1 vanished skipped", stdout.getvalue())
+        self.assertIn("web: 2", stdout.getvalue())
+        self.assertIn("Total skill invocations: 2", stdout.getvalue())
+        self.assertIn("gone.jsonl", stderr.getvalue())
+
+    def test_readable_logs_preserve_exact_counts(self) -> None:
+        self.write_log([event([skill_call("git"), {"functionCall": {"name": "read"}}])])
+        self.log.with_name("other.jsonl").write_text(
+            event([skill_call("git"), skill_call("web")]) + "\n", encoding="utf-8"
+        )
+
+        proc = self.run_cli("--all-tools")
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertIn("Analyzed 2 chat sessions", proc.stdout)
+        self.assertNotIn("vanished skipped", proc.stdout)
+        self.assertIn("4 tool calls total", proc.stdout)
+        self.assertIn("  skill: 3", proc.stdout)
+        self.assertIn("  read: 1", proc.stdout)
+        self.assertIn("  git: 2", proc.stdout)
+        self.assertIn("  web: 1", proc.stdout)
+        self.assertIn("Total skill invocations: 3", proc.stdout)
+
+    def test_counts_each_call_before_requesting_the_next(self) -> None:
+        self.write_log([event([skill_call("git")])])
+        main = runpy.run_path(str(SCRIPT))["main"]
+        skills: Counter[str] = Counter()
+        tools: Counter[str] = Counter()
+        counters = iter((skills, tools))
+
+        def calls(_: str) -> Iterator[tuple[str, str, str]]:
+            yield "skill", "git", TS
+            self.assertEqual(skills["git"], 1)
+            self.assertEqual(tools["skill"], 1)
+            yield "skill", "git", TS
+
+        with (
+            patch.dict(main.__globals__, parse_function_calls=calls, Counter=lambda: next(counters)),
+            patch.object(sys, "argv", [str(SCRIPT), "--logs-dir", str(self.logs_dir)]),
+            redirect_stdout(io.StringIO()),
+        ):
+            main()
+
+        self.assertEqual(skills["git"], 2)
+        self.assertEqual(tools["skill"], 2)
 
 
 if __name__ == "__main__":

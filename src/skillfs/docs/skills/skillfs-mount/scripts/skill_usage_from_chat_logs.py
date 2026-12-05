@@ -105,16 +105,23 @@ def main():
     tool_counter = Counter()
     total_calls = 0
     file_count = 0
+    skipped_count = 0
 
     for fp in files:
+        try:
+            for tool_name, skill_name, _ in parse_function_calls(fp):
+                total_calls += 1
+                tool_counter[tool_name] += 1
+                if tool_name == "skill" and skill_name:
+                    skill_counter[skill_name] += 1
+        except FileNotFoundError:
+            skipped_count += 1
+            print(f"Warning: skipped vanished chat log: {fp}", file=sys.stderr)
+            continue
         file_count += 1
-        for tool_name, skill_name, _ in parse_function_calls(fp):
-            total_calls += 1
-            tool_counter[tool_name] += 1
-            if tool_name == "skill" and skill_name:
-                skill_counter[skill_name] += 1
 
-    print(f"Analyzed {file_count} chat sessions under {args.logs_dir}, "
+    skipped_suffix = f" ({skipped_count} vanished skipped)" if skipped_count else ""
+    print(f"Analyzed {file_count} chat sessions under {args.logs_dir}{skipped_suffix}, "
           f"{total_calls} tool calls total\n")
 
     if args.all_tools:
