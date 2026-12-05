@@ -37,6 +37,8 @@ from pathlib import Path
 INSTANCE = re.compile(
     r"([A-Za-z0-9_.-]+__[A-Za-z0-9_.-]+?-\d+)(?:-[0-9a-f]{8})?(?![0-9])"
 )
+SESSION_DIGEST = re.compile(r"-[0-9a-f]{8}\Z")
+OPENCLAW_WRAPPER = re.compile(r"^(?:\.openclaw-swebench-|openclaw-|swebench-)")
 CALL_ID = re.compile(r'"(?:toolCallId|tool_call_id|toolUseId|id)"\s*:\s*"([^"]{6,})"')
 
 
@@ -58,8 +60,7 @@ class Attribution:
     """Maps session ids and tool call ids to instance ids."""
 
     def __init__(self, known: list[str], profiles: Path | None) -> None:
-        # Longest first, so django__django-1315 can never shadow django__django-13158.
-        self.known = sorted(set(known), key=len, reverse=True)
+        self.known = set(known)
         self.by_call: dict[str, str] = {}
         if profiles and profiles.is_dir():
             for profile in sorted(path for path in profiles.iterdir() if path.is_dir()):
@@ -73,9 +74,18 @@ class Attribution:
         for value in values:
             if not isinstance(value, str):
                 continue
-            for known in self.known:
-                if known in value:
-                    return known
+            if value in self.known:
+                return value
+            # OpenClaw session IDs and profile aliases end in an eight-digit
+            # hex digest. Check the unwrapped session first, since a legitimate
+            # instance ID can itself start with a wrapper prefix.
+            if digest := SESSION_DIGEST.search(value):
+                instance = value[:digest.start()]
+                if instance in self.known:
+                    return instance
+                instance = OPENCLAW_WRAPPER.sub("", instance)
+                if instance in self.known:
+                    return instance
             if not self.known and (match := INSTANCE.search(value)):
                 return match.group(1)
         return "unknown"
