@@ -346,6 +346,7 @@ def convert_session_to_trace(
             "timestamp": tc_info.get("timestamp", now_iso()),
         }
 
+    final_text_parts: list[str] = []
     for event in session_events:
         etype = event.get("type", "")
 
@@ -388,6 +389,11 @@ def convert_session_to_trace(
             })
 
         elif role == "assistant":
+            if isinstance(content, str):
+                content = [{"type": "text", "text": content}]
+            elif not isinstance(content, list):
+                content = []
+
             stop_reason = msg.get("stopReason", "")
             usage = msg.get("usage", {})
             input_tok = usage.get("input", 0)
@@ -401,12 +407,19 @@ def convert_session_to_trace(
 
             ce_content = []
             has_tool_call = False
+            text_parts = []
 
             for block in content:
+                if not isinstance(block, dict):
+                    continue
                 btype = block.get("type", "")
 
                 if btype == "text":
-                    ce_content.append({"type": "text", "text": block["text"]})
+                    text = block.get("text")
+                    if isinstance(text, str):
+                        ce_content.append({"type": "text", "text": text})
+                        if text.strip():
+                            text_parts.append(text)
 
                 elif btype == "toolCall":
                     # Convert to claw-eval tool_use block
@@ -436,9 +449,13 @@ def convert_session_to_trace(
             # Extract reasoning content if present
             reasoning = None
             for block in content:
-                if block.get("type") == "thinking":
+                if isinstance(block, dict) and block.get("type") == "thinking":
                     reasoning = block.get("thinking", "")
                     break
+
+            # Keep the latest nonblank assistant answer in session event order.
+            if text_parts:
+                final_text_parts = text_parts
 
             body_events.append({
                 "type": "message",
@@ -531,22 +548,7 @@ def convert_session_to_trace(
         },
     ]
     output_events.extend(body_events)
-
-    # Extract final_text from the last assistant message with text content
-    final_text = ""
-    for event in reversed(session_events):
-        if event.get("type") != "message":
-            continue
-        msg = event.get("message", {})
-        if msg.get("role") != "assistant":
-            continue
-        content = msg.get("content", [])
-        for block in content:
-            if block.get("type") == "text" and block.get("text", "").strip():
-                final_text = block["text"].strip()
-                break
-        if final_text:
-            break
+    final_text = "\n".join(final_text_parts).strip()
 
     # 4. Fetch audit data from mock services (or use preloaded data)
     if preloaded_audit_data is not None:
