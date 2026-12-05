@@ -40,6 +40,9 @@ class ExtractionError(Exception):
 
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_ISO_DATE = r"[0-9]{4}(?:-[0-9]{2}-[0-9]{2}|[0-9]{4}|-W[0-9]{2}(?:-[0-9])?|W[0-9]{2}[0-9]?)"
+_ISO_CLOCK = r"[0-9]{2}(?::?[0-9]{2}){0,2}"
+_ISO_FRACTION = r"([0-9]{1,9})[0-9]*"
 
 
 def ns_to_iso(ns: int) -> str:
@@ -75,19 +78,32 @@ def parse_time_value(value: str) -> int:
             return raw * 1_000
         return raw
 
+    if normalized.endswith(("Z", "z")):
+        normalized = normalized[:-1] + "+00:00"
     try:
-        dt = datetime.fromisoformat(normalized.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(normalized)
     except ValueError as exc:
         raise ExtractionError(f"Invalid timestamp value: {value}") from exc
 
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    # Integer arithmetic only: converting through a float second value
-    # (dt.timestamp() * 1e9) injects binary floating-point error into the
-    # nanosecond result and rounds the maximum supported datetime into the
-    # next year. timedelta components are exact for every supported date.
-    delta = dt - datetime(1970, 1, 1, tzinfo=UTC)
-    return ((delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1_000
+    wall_time = normalized
+    offset_ns = 0
+    if (offset := dt.utcoffset()) is not None:
+        offset_start = max(normalized.rfind("+"), normalized.rfind("-"))
+        wall_time, offset_text = normalized[:offset_start], normalized[offset_start:]
+        offset_ns = abs(offset).seconds * 1_000_000_000
+        # datetime truncates the offset fraction and drops it entirely at zero seconds.
+        if fraction := re.fullmatch(rf"(?:{_ISO_CLOCK}[.,]|[0-9]{{6}}){_ISO_FRACTION}", offset_text[1:]):
+            offset_ns += int(fraction[1].ljust(9, "0"))
+        if offset_text.startswith("-"):
+            offset_ns = -offset_ns
+
+    # Convert the wall time with integer arithmetic, then subtract the signed offset.
+    delta = dt.replace(tzinfo=UTC) - _EPOCH
+    wall_ns = ((delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1_000
+    # Count the decimal after the clock because "." can also separate the date and time.
+    if fraction := re.fullmatch(rf"{_ISO_DATE}.{_ISO_CLOCK}[.,]{_ISO_FRACTION}", wall_time, re.DOTALL):
+        wall_ns += int(fraction[1].ljust(9, "0")[6:])
+    return wall_ns - offset_ns
 
 
 def parse_json_column(raw: str | None) -> list[Any]:
