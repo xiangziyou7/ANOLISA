@@ -46,5 +46,11 @@ export function fallbackSummary(text: string): string {
   const firstLine = text.split("\n").find((line) => line.trim().length > 0) ?? text;
   const clean = firstLine.replace(/^(user|assistant|tool):\s*/i, "").trim();
   if (clean.length <= 80) return clean;
-  return clean.slice(0, 80) + "...";
+  // Keep the 80 UTF-16 code unit cap without splitting a surrogate pair.
+  const beforeCut = clean.charCodeAt(79);
+  const afterCut = clean.charCodeAt(80);
+  const cutPair =
+    beforeCut >= 0xd800 && beforeCut <= 0xdbff &&
+    afterCut >= 0xdc00 && afterCut <= 0xdfff;
+  return clean.slice(0, cutPair ? 79 : 80) + "...";
 }
