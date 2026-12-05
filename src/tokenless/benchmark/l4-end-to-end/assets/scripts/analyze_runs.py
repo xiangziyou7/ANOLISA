@@ -282,7 +282,7 @@ def proxy(runs, hosts_map):
     """Wire-level savings from the comparison side's own per-request proxy log."""
     out = {}
     for arm in [a for a in ARMS if a in PROXY_ARMS]:
-        orig = opt = n = active = 0
+        orig = opt = n = active = valid_pairs = 0
         per_host = {}
         for host, hdir in hosts_map.items():
             jf = f"{runs}/{hdir}/logs/proxy_{arm}.repeat{REPEAT}.requests.jsonl"
@@ -298,24 +298,33 @@ def proxy(runs, hosts_map):
                 except json.JSONDecodeError:
                     continue
                 n += 1
-                ho += r.get("input_tokens_original") or 0
-                hp += r.get("input_tokens_optimized") or 0
+                raw_orig = r.get("input_tokens_original")
+                raw_opt = r.get("input_tokens_optimized")
+                if (
+                    isinstance(raw_orig, int)
+                    and not isinstance(raw_orig, bool)
+                    and raw_orig >= 0
+                    and isinstance(raw_opt, int)
+                    and not isinstance(raw_opt, bool)
+                    and raw_opt >= 0
+                ):
+                    ho += raw_orig
+                    hp += raw_opt
+                    valid_pairs += 1
                 if (r.get("tokens_saved") or 0) > 0:
                     active += 1
             orig += ho
             opt += hp
             per_host[host] = round((ho - hp) / ho * 100, 2) if ho else None
         vals = sorted(v for v in per_host.values() if v is not None)
-        # No requests and "ran but saved nothing" must not both read as 0.0: an
-        # arm with no proxy log has no data (null), a different verdict from a
-        # measured zero. Null tells the reader the wire metric is simply absent
-        # for this arm rather than that compression achieved nothing.
+        # Absolute savings need a measured pair. Percentage savings also need
+        # a positive original-token total.
         out[arm] = {
             "has_data": n > 0,
             "requests": n,
             "orig_input_tokens": orig,
             "optimized_input_tokens": opt,
-            "tokens_saved": (orig - opt) if orig else None,
+            "tokens_saved": (orig - opt) if valid_pairs else None,
             "wire_savings_pct": round((orig - opt) / orig * 100, 2) if orig else None,
             "requests_active_pct": round(active / n * 100, 1) if n else None,
             "wire_savings_pct_by_host": per_host,
