@@ -95,12 +95,19 @@ class ProcessIdentity:
     start_ticks: int
 
 
+def _process_stat_fields(pid: int) -> list[str]:
+    # The comm field can contain parentheses and bytes that are not valid UTF-8.
+    text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    _, _, fields = text.rpartition(")")
+    if not fields.startswith(" "):
+        raise ValueError("missing procfs stat field separator")
+    return fields.split()
+
+
 def read_process_identity(pid: int) -> ProcessIdentity | None:
     """Read starttime after the final comm delimiter, including unusual names."""
     try:
-        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        fields = text[text.rindex(")") + 2 :].split()
-        start_ticks = int(fields[19])
+        start_ticks = int(_process_stat_fields(pid)[19])
         return ProcessIdentity(pid, start_ticks) if start_ticks >= 0 else None
     except (OSError, IndexError, ValueError):
         return None
@@ -131,8 +138,7 @@ def read_status(pid: int) -> dict[str, int]:
 def read_cpu_ticks(pid: int) -> int | None:
     """Return user plus system CPU ticks, or no measurement after a failed read."""
     try:
-        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        fields = text[text.rfind(")") + 2 :].split()
+        fields = _process_stat_fields(pid)
         user, system = int(fields[11]), int(fields[12])
         return user + system if user >= 0 and system >= 0 else None
     except (OSError, IndexError, ValueError):
