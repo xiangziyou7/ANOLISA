@@ -16,6 +16,7 @@ import math
 import re
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -693,6 +694,59 @@ def read_text_file(path: Path) -> str:
         return ""
 
 
+def _oom_timestamp(prefix: str) -> tuple[str, float] | None:
+    """Read a boot-relative or wall-clock timestamp preceding an OOM report."""
+    bracket = re.search(r"\[([^]]+)\]", prefix)
+    if bracket:
+        stamp = bracket[1].strip()
+    else:
+        fields = prefix.split(maxsplit=1)
+        stamp = fields[0] if fields else ""
+    if re.fullmatch(r"\d+(?:\.\d+)?", stamp):
+        return "boot", float(stamp)
+    try:
+        instant = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            instant = datetime.strptime(stamp, "%a %b %d %H:%M:%S %Y").replace(
+                tzinfo=timezone.utc
+            )
+        except ValueError:
+            return None
+    if instant.tzinfo is None:
+        instant = instant.replace(tzinfo=timezone.utc)
+    return "wall", instant.timestamp()
+
+
+def _count_oom_kills(lines: list[str]) -> int:
+    reports: dict[tuple[str, str], tuple[list[float], list[float]]] = {}
+    for line in lines:
+        match = re.search(
+            r"\bkilled process\s+(\d+)\b|\boom-kill\b.*?\bpid=(\d+)\b",
+            line,
+            re.IGNORECASE,
+        )
+        if match is None or (timestamp := _oom_timestamp(line[:match.start()])) is None:
+            continue
+        clock, seconds = timestamp
+        summary_pid, structured_pid = match.groups()
+        summaries, structured = reports.setdefault((summary_pid or structured_pid, clock), ([], []))
+        (summaries if summary_pid is not None else structured).append(seconds)
+
+    count = len(lines)
+    for summaries, structured in reports.values():
+        summaries.sort()
+        start = 0
+        for seconds in sorted(structured):
+            # dmesg -T has one-second resolution, so the pair can straddle a
+            # second boundary. Each summary can match at most one report.
+            index = bisect_left(summaries, seconds - 1, lo=start)
+            if index < len(summaries) and summaries[index] <= seconds + 1:
+                count -= 1
+                start = index + 1
+    return count
+
+
 def scan_stability(run_dir: Path, worker: dict[str, Any]) -> dict[str, Any]:
     """Collect panic/OOM/restart evidence from the run artifacts."""
     logs = read_text_file(run_dir / "trace.log") + "\n" + read_text_file(run_dir / "runner.log")
@@ -700,7 +754,6 @@ def scan_stability(run_dir: Path, worker: dict[str, Any]) -> dict[str, Any]:
         re.findall(r"(?i)(thread '[^']*' panicked at|panicked at|panic!)", logs)
     )
     abort_count = len(re.findall(r"(?i)(SIGABRT|Aborted|core dumped)", logs))
-    oom_recovery_none = "OOM recovery: no OOM kill events found in dmesg" in logs
     oom_lines = [
         line
         for line in logs.splitlines()
@@ -708,7 +761,7 @@ def scan_stability(run_dir: Path, worker: dict[str, Any]) -> dict[str, Any]:
         and "no OOM kill events found" not in line
         and "OOM recovery: scanning" not in line
     ]
-    oom_kill = 0 if oom_recovery_none else len(oom_lines)
+    oom_kill = _count_oom_kills(oom_lines)
     cgroup_events = run_dir / "memory.events"
     cgroup_oom: int | str = "N/A"
     if cgroup_events.is_file():

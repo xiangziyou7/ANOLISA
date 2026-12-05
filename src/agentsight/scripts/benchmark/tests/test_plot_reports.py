@@ -345,3 +345,78 @@ def test_rolling_rss_slope_keeps_both_window_boundaries(
 
     assert rolling_times == expected_times
     assert slopes == pytest.approx([10800.0, 10800.0, 10800.0])
+
+
+def test_scan_stability_counts_oom_kills_after_clean_startup_message(
+    tmp_path: Path,
+) -> None:
+    from plot_metrics import scan_stability
+
+    (tmp_path / "trace.log").write_text(
+        "OOM recovery: no OOM kill events found in dmesg\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "runner.log").write_text("worker started\n", encoding="utf-8")
+    assert scan_stability(tmp_path, {})["oom"] == 0
+
+    (tmp_path / "runner.log").write_text(
+        "kernel: Out of memory: Killed process 42 (worker)\n",
+        encoding="utf-8",
+    )
+    assert scan_stability(tmp_path, {})["oom"] == 1
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("[   42.100000]", "[   42.100000]"),
+        ("[   42.100000]", "[   42.200000]"),
+        ("[Fri Apr 17 10:00:00 2026]", "[Fri Apr 17 10:00:01 2026]"),
+        ("2026-04-17T10:00:00Z kernel:", "2026-04-17T10:00:01Z kernel:"),
+    ],
+)
+def test_scan_stability_counts_paired_kernel_reports_as_one_kill(
+    tmp_path: Path, first: str, second: str,
+) -> None:
+    from plot_metrics import scan_stability
+
+    (tmp_path / "runner.log").write_text(
+        f"{first} oom-kill:constraint=CONSTRAINT_MEMCG,task=worker,pid=42,uid=0\n"
+        f"{second} Memory cgroup out of memory: Killed process 42 (worker)\n",
+        encoding="utf-8",
+    )
+    assert scan_stability(tmp_path, {})["oom"] == 1
+
+
+def test_scan_stability_counts_separate_kills_of_reused_pid(tmp_path: Path) -> None:
+    from plot_metrics import scan_stability
+
+    log = tmp_path / "runner.log"
+    first = "[   42.100000] oom-kill:constraint=CONSTRAINT_MEMCG,task=worker,pid=42,uid=0\n"
+    later = "[   52.100000] Out of memory: Killed process 42 (worker)\n"
+    log.write_text(first + later, encoding="utf-8")
+    assert scan_stability(tmp_path, {})["oom"] == 2
+
+    (tmp_path / "trace.log").write_text(
+        first
+        + "[   52.000000] oom-kill:constraint=CONSTRAINT_MEMCG,task=worker,pid=42,uid=0\n",
+        encoding="utf-8",
+    )
+    log.write_text(
+        "[   42.200000] Out of memory: Killed process 42 (worker)\n" + later,
+        encoding="utf-8",
+    )
+    assert scan_stability(tmp_path, {})["oom"] == 2
+
+
+def test_scan_stability_keeps_unpaired_kernel_reports(tmp_path: Path) -> None:
+    from plot_metrics import scan_stability
+
+    (tmp_path / "runner.log").write_text(
+        "[ 42.1] oom-kill:constraint=CONSTRAINT_MEMCG,task=worker,pid=42,uid=0\n"
+        "[ 42.2] Out of memory: Killed process 43 (other)\n"
+        "[ 42.3] Out of memory: Killed process 42 (worker)\n"
+        "[ 42.4] Out of memory: Killed process 42 (worker)\n",
+        encoding="utf-8",
+    )
+    assert scan_stability(tmp_path, {})["oom"] == 3
