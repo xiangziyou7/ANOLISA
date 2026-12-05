@@ -42,8 +42,11 @@ def _cached_claude_version(claude_bin: str) -> tuple | None:
         with open(_CLAUDE_VERSION_CACHE) as f:
             key, _, ver_str = f.read().strip().partition("\n")
         if key == cache_key:
-            return parse_version(ver_str)
-    except OSError:
+            cached = parse_version(ver_str)
+            if cached is not None:
+                return cached
+    except (OSError, ValueError):
+        # Unreadable or invalid cached data can be replaced by a live probe.
         pass
 
     try:
@@ -53,12 +56,12 @@ def _cached_claude_version(claude_bin: str) -> tuple | None:
             text=True,
             timeout=5,
         )
+        if proc.returncode != 0:
+            return None
+        ver = parse_version(proc.stdout)
     except Exception as e:
         warn(f"claude --version failed: {e}")
         return None
-    if proc.returncode != 0:
-        return None
-    ver = parse_version(proc.stdout)
     if ver:
         try:
             # Same hardened write as other ~/.tokenless state files (0o600,
@@ -66,7 +69,7 @@ def _cached_claude_version(claude_bin: str) -> tuple | None:
             secure_write_text(
                 _CLAUDE_VERSION_CACHE, f"{cache_key}\n{proc.stdout.strip()}"
             )
-        except OSError:
+        except (OSError, UnicodeEncodeError):
             pass
     return ver
 
