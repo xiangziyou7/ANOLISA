@@ -141,6 +141,10 @@ def combine(rows):
             existing.unbound_score_directories = list(
                 dict.fromkeys([*existing.unbound_score_directories, *row.unbound_score_directories])
             )
+            if existing.facts is not None and row.facts is not None and existing.facts != row.facts:
+                raise ReportError("同一输入与输出的事实核验结果不一致")
+            if existing.facts is None and row.facts is not None:
+                existing.facts = row.facts
             if row.layer == "l4":
                 first, later = existing.task.get("resolved"), row.task.get("resolved")
                 if first is not None and later is not None and first != later:
