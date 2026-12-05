@@ -90,6 +90,27 @@ def test_h2load_summary_preserves_protocol_specific_measurements(
     assert h2load_stats.duration_ms("bad") is None
 
 
+@pytest.mark.parametrize(
+    ("token", "throughput"),
+    [("1..2", None), ("42.5", 42.5), (".5", 0.5), ("5.", 5.0)],
+)
+def test_h2load_throughput_parsing_preserves_request_evidence(
+    tmp_path: Path, token: str, throughput: float | None
+) -> None:
+    output = tmp_path / "h2load.txt"
+    output.write_text(
+        "requests: 12 total, 12 started, 12 done, 12 succeeded, "
+        "0 failed, 0 errored, 0 timeout\n"
+        f"finished in 1s, {token} req/s\n",
+        encoding="utf-8",
+    )
+    load = h2load_stats.summarize_h2load(output)
+    assert load["available"] is True
+    assert load["requests"] == 12
+    assert load["http_success"] == 12
+    assert load["throughput"] == throughput
+
+
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
 def test_h2load_percentile_summary_reaches_reports(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, newline: str

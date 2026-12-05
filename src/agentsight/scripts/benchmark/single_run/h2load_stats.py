@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from benchmark_stats import stats
+from benchmark_stats import numeric, stats
 
 
 def duration_ms(value: str) -> float | None:
@@ -46,7 +46,7 @@ def summarize_h2load(path: Path | None) -> dict[str, Any]:
         result["http_success"] = int(requests.group(2))
         result["timeouts"] = int(requests.group(3))
     if finished:
-        result["throughput"] = float(finished.group(1))
+        result["throughput"] = numeric(finished.group(1))
     if timing:
         # Newer h2load puts median/p95/p99 before mean; legacy output has no percentiles.
         fields = (
