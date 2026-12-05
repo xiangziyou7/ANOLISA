@@ -11,18 +11,22 @@ silent path rather than raising ``AttributeError`` and exiting 1.
 ``response-diagnostics`` hook already handle this input class; these
 tests pin the same behaviour for the remaining JSON-reading hooks.
 
-Each test drives the real script through subprocess with a stub binary
+The script tests run through subprocess with a stub binary
 where the hook's binary gate would otherwise skip before the parse, so
 the payload-shape path itself is what is under test.
 """
 
+import json
 import os
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from importlib import import_module
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 TESTS_DIR = Path(__file__).resolve().parent
 ADAPTERS = TESTS_DIR.parent / "adapters" / "tokenless"
@@ -109,6 +113,7 @@ class HookPayloadShapeMixin:
                 )
 
 
+@unittest.skipIf(os.name == "nt", "Codex tool-ready requires POSIX ownership checks")
 class CodexToolReadyPayloadShapeTest(HookPayloadShapeMixin, unittest.TestCase):
     """codex tool-ready must skip non-object payloads (fail-open)."""
 
@@ -154,6 +159,75 @@ class CommonRewritePayloadShapeTest(HookPayloadShapeMixin, unittest.TestCase):
         # stub keeps the parse reachable without invoking the binary.
         self.write_stub("tokenless", "#!/bin/sh\nexit 0\n")
         return self.build_env(path_dir=Path(self.tmpdir.name))
+
+
+class HookAttributionShapeTest(unittest.TestCase):
+    """Exercise the shared runtime with a real adapter and a mocked Core."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        with patch.object(sys, "path", [str(COMMON_HOOKS), str(ADAPTERS), *sys.path]):
+            cls.runtime = import_module("hook_runtime")
+            cls.adapter = import_module("opencode.hook_adapter")
+
+    def test_pre_tool_skips_invalid_ids(self) -> None:
+        for field in ("session_id", "tool_use_id"):
+            for value in (None, 123, ["id"], {"id": 1}, "", "valid-id"):
+                with self.subTest(field=field, value=value):
+                    payload = {"session_id": "session", "tool_use_id": "call"}
+                    payload[field] = value
+                    payload.update(tool_name="Bash", tool_input={"command": "git status"})
+                    with (
+                        patch.object(sys, "stdin", StringIO(json.dumps(payload))),
+                        patch.object(sys, "stdout", StringIO()) as stdout,
+                        patch.object(self.runtime, "resolve_binary", return_value="tokenless"),
+                        patch.object(self.adapter, "recovery_available", return_value=False),
+                        patch.object(self.runtime, "run_compress", return_value=None) as core,
+                        self.assertRaises(SystemExit) as exit_info,
+                    ):
+                        self.runtime.pre_tool(self.adapter, "opencode")
+
+                    self.assertEqual(exit_info.exception.code, 0)
+                    self.assertEqual(stdout.getvalue(), "{}\n")
+                    if value == "valid-id":
+                        core.assert_called_once()
+                        request = core.call_args.args[1]
+                        self.assertEqual(request["attribution"][field], value)
+                    else:
+                        core.assert_not_called()
+
+    def test_post_tool_omits_invalid_ids_from_core_and_state_lookup(self) -> None:
+        for field in ("session_id", "tool_use_id"):
+            for value in (None, 123, ["id"], {"id": 1}, "", "valid-id"):
+                with self.subTest(field=field, value=value):
+                    payload = {"session_id": "session", "tool_use_id": "call"}
+                    payload[field] = value
+                    payload.update(tool_name="WebFetch", tool_response="ok")
+                    with (
+                        patch.object(sys, "stdin", StringIO(json.dumps(payload))),
+                        patch.object(sys, "stdout", StringIO()) as stdout,
+                        patch.object(self.runtime, "resolve_binary", return_value="tokenless"),
+                        patch.object(self.adapter, "recovery_available", return_value=False),
+                        patch.object(
+                            self.runtime, "consume_output_optimization", return_value="rtk"
+                        ) as consume,
+                        patch.object(self.runtime, "run_compress", return_value=None) as core,
+                    ):
+                        self.runtime.post_tool(self.adapter, "opencode")
+
+                    self.assertEqual(stdout.getvalue(), "{}\n")
+                    core.assert_called_once()
+                    request = core.call_args.args[1]
+                    if value == "valid-id":
+                        self.assertEqual(request["attribution"][field], value)
+                        consume.assert_called_once_with(
+                            "opencode", payload["session_id"], payload["tool_use_id"]
+                        )
+                        self.assertEqual(request["input"]["output_optimization"], "rtk")
+                    else:
+                        self.assertNotIn(field, request["attribution"])
+                        consume.assert_not_called()
+                        self.assertEqual(request["input"]["output_optimization"], "none")
 
 
 if __name__ == "__main__":

@@ -22,6 +22,10 @@ from result_utils import post_tool_payload_fields
 _PRE_TOOL_TIMEOUT = 8
 
 
+def _nonempty_id(value: object) -> str:
+    return value if isinstance(value, str) and value else ""
+
+
 def pre_tool(
     adapter: ModuleType, agent_id: str, *, recovery_only: bool = False
 ) -> None:
@@ -64,9 +68,9 @@ def pre_tool(
     if not isinstance(command, str) or not command:
         skip()
 
-    session_id = input_data.get("session_id", "")
-    tool_use_id = adapter.tool_call_id(input_data)
-    if not tool_use_id:
+    session_id = _nonempty_id(input_data.get("session_id"))
+    tool_use_id = _nonempty_id(adapter.tool_call_id(input_data))
+    if not session_id or not tool_use_id:
         skip()
 
     tool_name, recovery_input = adapter.pre_tool_input(input_data)
@@ -120,13 +124,14 @@ def post_tool(adapter: ModuleType, agent_id: str) -> None:
         warn("PostToolUse payload is not a JSON object. Passing through unchanged.")
         skip()
     data = adapter.prepare_input(data)
-    session_id = data.get("session_id", "")
-    call_id = adapter.tool_call_id(data)
-    try:
-        optimization = consume_output_optimization(agent_id, session_id, call_id)
-    except OSError as error:
-        warn(f"failed to consume PreTool optimization state: {error}")
-        optimization = "none"
+    session_id = _nonempty_id(data.get("session_id"))
+    call_id = _nonempty_id(adapter.tool_call_id(data))
+    optimization = "none"
+    if session_id and call_id:
+        try:
+            optimization = consume_output_optimization(agent_id, session_id, call_id)
+        except OSError as error:
+            warn(f"failed to consume PreTool optimization state: {error}")
     binary = resolve_binary(
         "tokenless", _TOKENLESS_FALLBACK, _TOKENLESS_LOCAL_SHARE, _TOKENLESS_LOCAL_LIB
     )
