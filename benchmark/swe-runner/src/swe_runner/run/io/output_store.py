@@ -35,7 +35,7 @@ _RUN_METADATA_FILE = "run_metadata.json"
 _predictions_lock = threading.Lock()
 
 
-def _write_json_atomic(path: Path, payload: Any) -> None:
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     """Replace *path* with *payload* without leaving a truncated file behind."""
     tmp_path = path.with_name(f"{path.name}.tmp")
     tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -72,12 +72,12 @@ class RunOutputStore:
         )
 
     def _load_predictions(self) -> dict[str, Any]:
-        """Load ``preds.json``, ignoring a file a previous run left incomplete."""
-        if not self.predictions_path.exists():
-            return {}
+        """Load predictions, recovering from corrupt files and surfacing read I/O errors."""
         try:
             loaded = json.loads(self.predictions_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+        except FileNotFoundError:
+            return {}
+        except (UnicodeDecodeError, ValueError) as exc:
             logger.warning(
                 "OUTPUT_LOAD_PREDICTIONS_FAILED file=%s error=%s", self.predictions_path, exc
             )
@@ -153,9 +153,10 @@ class RunOutputStore:
             result.prediction is not None,
             self.output_dir,
         )
-        self.write_instance_result_file(result)
+        # Resume skips existing result files, so publish one only after its prediction.
         if result.prediction:
             self.write_prediction(result.prediction)
+        self.write_instance_result_file(result)
         logger.info("OUTPUT_SAVE_END instance=%s", result.instance.instance_id)
 
     def _load_existing_run_metadata(self) -> dict[str, Any] | None:
