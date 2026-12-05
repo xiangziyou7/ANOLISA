@@ -71,6 +71,8 @@ export class SelectiveContextEngine implements ContextEngine {
 
   private activeSessionId: string | null = null;
   private turnSummaryCache = new Map<string, Map<number, string>>();
+  // Keep pending writes through read-cache eviction. Promises share in-flight model work.
+  private pendingTurnSummaries = new Map<string, Map<number, string | Promise<string>>>();
   private turnMessagesCache = new Map<string, Map<number, AgentMessage[]>>();
   private sessionAccessOrder: string[] = [];
 
@@ -414,40 +416,70 @@ export class SelectiveContextEngine implements ContextEngine {
     bindings: Map<number, number>,
   ): Promise<Map<number, string>> {
     const archived = this.getSummariesForSession(sessionId);
-    const summaries = new Map<number, string>();
-    for (const [liveTurn, archiveTurn] of bindings) {
-      const summary = archived.get(archiveTurn);
-      if (summary !== undefined) summaries.set(liveTurn, summary);
-    }
-
-    const olderTurns = turns.slice(0, -this.config.freshTailTurns);
-    const summarizeFn = this.summarizeFn;
-    if (!summarizeFn || olderTurns.length === 0) return summaries;
-    const needSummary = olderTurns.filter((turn) => !summaries.has(turn.turnSeq));
-
-    const results = await Promise.allSettled(
-      needSummary.map((turn) => {
-        const text = turn.messages
-          .map((message) => `${message.role}: ${this.extractContent(message)}`)
-          .join("\n");
-        return summarizeFn(text).then((summary) => ({ turnSeq: turn.turnSeq, summary }));
-      }),
-    );
-
-    for (const result of results) {
-      if (result.status !== "fulfilled") continue;
-      const { turnSeq, summary } = result.value;
-      summaries.set(turnSeq, summary);
-      const archiveTurn = bindings.get(turnSeq);
-      if (archiveTurn === undefined) continue;
-      archived.set(archiveTurn, summary);
-      try {
-        this.store.setTurnSummary(sessionId, archiveTurn, summary);
-      } catch {
-        // best-effort persist
+    const pending = this.pendingTurnSummaries.get(sessionId)
+      ?? new Map<number, string | Promise<string>>();
+    for (const [archiveTurn, summary] of pending) {
+      if (typeof summary === "string" && this.persistTurnSummary(sessionId, archiveTurn, summary)) {
+        pending.delete(archiveTurn);
       }
     }
+
+    const summaries = new Map<number, string>();
+    for (const [liveTurn, archiveTurn] of bindings) {
+      const summary = pending.get(archiveTurn) ?? archived.get(archiveTurn);
+      if (typeof summary === "string") summaries.set(liveTurn, summary);
+    }
+
+    const summarizeFn = this.summarizeFn;
+    if (!summarizeFn) return summaries;
+    const olderTurns = turns.slice(0, -this.config.freshTailTurns);
+    const needSummary = olderTurns.filter((turn) => !summaries.has(turn.turnSeq));
+
+    await Promise.allSettled(
+      needSummary.map(async (turn) => {
+        const summarize = () => {
+          const text = turn.messages
+            .map((message) => `${message.role}: ${this.extractContent(message)}`)
+            .join("\n");
+          return summarizeFn(text);
+        };
+        const archiveTurn = bindings.get(turn.turnSeq);
+        if (archiveTurn === undefined) {
+          summaries.set(turn.turnSeq, await summarize());
+          return;
+        }
+
+        let result = pending.get(archiveTurn);
+        if (result === undefined) {
+          result = Promise.resolve().then(summarize);
+          pending.set(archiveTurn, result);
+          this.pendingTurnSummaries.set(sessionId, pending);
+          try {
+            const summary = await result;
+            pending.set(archiveTurn, summary);
+            if (this.persistTurnSummary(sessionId, archiveTurn, summary)) pending.delete(archiveTurn);
+          } catch (error) {
+            pending.delete(archiveTurn);
+            throw error;
+          }
+        }
+        summaries.set(turn.turnSeq, await result);
+      }),
+    );
+    if (pending.size === 0 && this.pendingTurnSummaries.get(sessionId) === pending) {
+      this.pendingTurnSummaries.delete(sessionId);
+    }
     return summaries;
+  }
+
+  private persistTurnSummary(sessionId: string, archiveTurn: number, summary: string): boolean {
+    try {
+      this.store.setTurnSummary(sessionId, archiveTurn, summary);
+    } catch {
+      return false;
+    }
+    this.turnSummaryCache.get(sessionId)?.set(archiveTurn, summary);
+    return true;
   }
 
   private cacheTurnMessages(
