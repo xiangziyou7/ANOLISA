@@ -67,17 +67,23 @@ def diagnostic_output(message: str) -> dict:
 def response(data: dict) -> ToolResult:
     tool = data.get("tool_name", "unknown")
     raw = data.get("tool_response", "")
-    value = raw
-    if isinstance(raw, dict):
-        visible = raw.get("llmContent")
+    if isinstance(raw, str):
+        parsed = try_parse_json(raw)
+        is_serialized_wrapper = (
+            isinstance(parsed, dict)
+            and bool(parsed)
+            and set(parsed).issubset({"llmContent", "returnDisplay", "isError", "error"})
+            and ("llmContent" in parsed or "returnDisplay" in parsed)
+        )
+        wrapper = parsed if is_serialized_wrapper else None
+    else:
+        wrapper = raw if isinstance(raw, dict) else None
+    visible = None
+    if isinstance(wrapper, dict):
+        visible = wrapper.get("llmContent")
         if visible is None:
-            visible = raw.get("returnDisplay")
-        if visible is not None:
-            value = visible
-    elif isinstance(raw, str):
-        wrapper = try_parse_json(raw)
-        if isinstance(wrapper, dict) and wrapper.get("llmContent") is not None:
-            value = wrapper["llmContent"]
+            visible = wrapper.get("returnDisplay")
+    value = raw if visible is None else visible
     if isinstance(value, str) and is_skill_file(value):
         skip()
     envelope = value
@@ -105,7 +111,7 @@ def response(data: dict) -> ToolResult:
     status = result_status(
         data.get("status", ""),
         data.get("is_error") is True
-        or (isinstance(raw, dict) and raw.get("isError") is True),
+        or (isinstance(wrapper, dict) and wrapper.get("isError") is True),
         process_result(value) if tool in SHELL_TOOLS else None,
     )
     return ToolResult(
