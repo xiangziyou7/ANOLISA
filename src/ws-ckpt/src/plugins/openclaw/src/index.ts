@@ -13,7 +13,6 @@
 import { PluginConfigManager } from "./config.js";
 import { EnvironmentChecker } from "./environment-check.js";
 import { BtrfsManager } from "./btrfs-manager.js";
-import type { PluginConfig } from "./types.js";
 import { loadPersistedConfig } from "./persist.js";
 import {
   definePluginEntry,
@@ -28,6 +27,8 @@ import { ensureToolsAllowlist } from "./whitelist.js";
 // register() — main entry point called by OpenClaw runtime
 // ---------------------------------------------------------------------------
 
+let registrationGeneration = 0;
+
 /**
  * Register the ws-ckpt plugin.
  *
@@ -38,6 +39,9 @@ import { ensureToolsAllowlist } from "./whitelist.js";
  * @param api - Plugin API provided by the OpenClaw runtime.
  */
 function register(api: OpenClawPluginApi): void {
+  const generation = ++registrationGeneration;
+  pluginState.environmentReady = false;
+  pluginState.manager = null;
   pluginState.pluginApi = api;
 
   // ------------------------------------------------------------------
@@ -58,17 +62,13 @@ function register(api: OpenClawPluginApi): void {
   }
 
   // ------------------------------------------------------------------
-  // 3. Create BtrfsManager (environment check deferred to async init)
+  // 2. Check the environment and initialize the workspace
   // ------------------------------------------------------------------
-  // Idempotent: keep manager identity stable across reloads (config ref already shared).
-  pluginState.manager ??= new BtrfsManager(config);
-  pluginState.manager.updateConfig(config);
-
   // Re-check environment on every register (daemon may start/stop between reloads).
   void (async () => {
     const checker = new EnvironmentChecker();
     const envResult = await checker.check();
-    pluginState.environmentReady = envResult.passed;
+    if (generation !== registrationGeneration) return;
 
     if (!envResult.passed) {
       const missing: string[] = [];
@@ -80,47 +80,56 @@ function register(api: OpenClawPluginApi): void {
       return;
     }
 
-    const cwdCheck = cwdInsideWorkspace(config.workspace);
-    if (cwdCheck.inside) {
-      pluginState.environmentReady = false;
-      console.warn(`[ws-ckpt] Refusing: ${cwdInsideWorkspaceReason(cwdCheck.cwd, config.workspace)}`);
-    } else {
-      try {
-        const ok = await pluginState.manager!.ensureWorkspace(config.workspace);
-        if (!ok) {
-          pluginState.environmentReady = false;
-          console.warn(
-            `[ws-ckpt] Degraded mode: workspace setup failed (${config.workspace})`,
-          );
-        }
-      } catch (err) {
-        pluginState.environmentReady = false;
-        console.warn(
-          `[ws-ckpt] Degraded mode: workspace setup failed (${config.workspace}):`,
-          err instanceof Error ? err.message : String(err),
-        );
+    while (generation === registrationGeneration) {
+      const workspace = config.workspace;
+      const cwdCheck = cwdInsideWorkspace(workspace);
+      if (cwdCheck.inside) {
+        console.warn(`[ws-ckpt] Refusing: ${cwdInsideWorkspaceReason(cwdCheck.cwd, workspace)}`);
+        return;
       }
+      // Isolate workspace and cache updates until this registration can publish them.
+      const manager = new BtrfsManager(config);
+      let ready: boolean;
+      try {
+        ready = await manager.ensureWorkspace(workspace);
+      } catch (err) {
+        if (workspace !== config.workspace) continue;
+        throw err;
+      }
+      if (generation !== registrationGeneration) return;
+      // The config tool remains available while registration is in progress.
+      if (workspace !== config.workspace) continue;
+      if (!ready) {
+        console.warn(
+          `[ws-ckpt] Degraded mode: workspace setup failed (${workspace})`,
+        );
+        return;
+      }
+      pluginState.manager = manager;
+      pluginState.environmentReady = true;
+      return;
     }
-
-    // No register-time policy prefetch: the view tool queries daemon
-    // every call anyway, and a stale prefetch from register time would
-    // mislead the user/LLM if the policy changed since then. Aligns with
-    // the hermes plugin (no cache).
-  })();
+  })().catch((err: unknown) => {
+    if (generation !== registrationGeneration) return;
+    console.warn(
+      `[ws-ckpt] Degraded mode: initialization failed (${config.workspace}):`,
+      err instanceof Error ? err.message : String(err),
+    );
+  });
 
   // ------------------------------------------------------------------
-  // 4. Warn if ws-ckpt tools are missing from the active allowlist
+  // 3. Warn if ws-ckpt tools are missing from the active allowlist
   //    (entries are written at install time, never from register())
   // ------------------------------------------------------------------
   ensureToolsAllowlist(api);
 
   // ------------------------------------------------------------------
-  // 5. Register tools
+  // 4. Register tools
   // ------------------------------------------------------------------
   registerTools(api);
 
   // ------------------------------------------------------------------
-  // 6. Register hooks
+  // 5. Register hooks
   // ------------------------------------------------------------------
   registerHooks(api, config);
 
