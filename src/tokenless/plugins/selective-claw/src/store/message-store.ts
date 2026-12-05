@@ -156,14 +156,13 @@ export class MessageStore {
 
   getMessagesByTurnSeqs(sessionId: string, turnSeqs: number[]): MessageRecord[] {
     if (turnSeqs.length === 0) return [];
-    // The number of placeholders is unbounded, so these statements stay uncached.
-    const placeholders = turnSeqs.map(() => "?").join(",");
-    const rows = this.db.prepare(`
+    // Bind the list once to stay below SQLite's parameter limit at any list size.
+    const rows = this.prepare(`
       SELECT message_id, session_id, seq, turn_seq, role, content, token_count, raw_message, created_at
       FROM messages
-      WHERE session_id = ? AND turn_seq IN (${placeholders})
+      WHERE session_id = ? AND turn_seq IN (SELECT value FROM json_each(?))
       ORDER BY seq ASC
-    `).all(sessionId, ...turnSeqs) as RawMessageRow[];
+    `).all(sessionId, JSON.stringify(turnSeqs)) as RawMessageRow[];
 
     return rows.map(toMessageRecord);
   }

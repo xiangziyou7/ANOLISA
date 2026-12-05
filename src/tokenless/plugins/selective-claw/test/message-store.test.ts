@@ -44,14 +44,14 @@ describe("MessageStore", () => {
       expect(store.getMessages("s2").map((message) => message.content)).toEqual(["deployment s2 1", "deployment s2 2"]);
     });
 
-    it("does not retain arbitrarily sized turn-selection statements", () => {
+    it("reuses a fixed turn-selection statement across list sizes", () => {
       store.createMessage({ sessionId: "s1", seq: 1, turnSeq: 1, role: "user", content: "one", tokenCount: 1 });
       store.createMessage({ sessionId: "s1", seq: 2, turnSeq: 2, role: "user", content: "two", tokenCount: 1 });
       const prepare = vi.spyOn(db, "prepare");
       for (const turnSeqs of [[1], [1, 2], [2], [1, 2]]) {
         expect(store.getMessagesByTurnSeqs("s1", turnSeqs).map((message) => message.turnSeq)).toEqual(turnSeqs);
       }
-      expect(prepare).toHaveBeenCalledTimes(4);
+      expect(prepare).toHaveBeenCalledTimes(1);
     });
 
     it("recovers search when FTS becomes available after preparation failed", () => {
