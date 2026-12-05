@@ -106,11 +106,11 @@ export class EnvironmentChecker {
   }
 
   /**
-   * Check whether the `ws-ckpt` CLI binary is on PATH.
+   * Check that the `ws-ckpt` CLI can be found and run.
    */
   private async checkCli(): Promise<boolean> {
     try {
-      await execFileAsync("which", ["ws-ckpt"], { timeout: 5000 });
+      await execFileAsync("ws-ckpt", ["--version"], { timeout: 5000 });
       return true;
     } catch {
       return false;

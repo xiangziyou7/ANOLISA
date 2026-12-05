@@ -19,36 +19,53 @@ const promisifiedMock = (execFile as any)[
   Symbol.for("nodejs.util.promisify.custom")
 ] as ReturnType<typeof vi.fn>;
 
+const probeFailures = [
+  { label: "ENOENT", error: Object.assign(new Error("spawn ws-ckpt ENOENT"), { code: "ENOENT" }) },
+  { label: "non-zero exit", error: Object.assign(new Error("command failed"), { code: 1 }) },
+  {
+    label: "timeout",
+    error: Object.assign(new Error("command killed"), { code: null, killed: true, signal: "SIGTERM" }),
+  },
+];
+
 describe("EnvironmentChecker", () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
   describe("check()", () => {
-    it("returns passed when CLI and daemon both available", async () => {
-      promisifiedMock.mockResolvedValue({ stdout: "ok", stderr: "" });
+    it("probes ws-ckpt directly and passes when both probes succeed", async () => {
+      promisifiedMock
+        .mockResolvedValueOnce({ stdout: "ws-ckpt 0.1.0", stderr: "" })
+        .mockResolvedValueOnce({ stdout: "ok", stderr: "" });
       const checker = new EnvironmentChecker();
       const r = await checker.check();
       expect(r.passed).toBe(true);
       expect(r.cliAvailable).toBe(true);
       expect(r.daemonRunning).toBe(true);
       expect(r.errors).toHaveLength(0);
+      expect(promisifiedMock.mock.calls).toEqual([
+        ["ws-ckpt", ["--version"], { timeout: 5000 }],
+        ["ws-ckpt", ["status"], { timeout: 10000, encoding: "utf-8" }],
+      ]);
     });
 
-    it("returns failed when CLI not found", async () => {
-      promisifiedMock.mockRejectedValue(new Error("not found"));
+    it.each(probeFailures)("skips status when --version fails with $label", async ({ error }) => {
+      promisifiedMock.mockRejectedValueOnce(error);
       const checker = new EnvironmentChecker();
       const r = await checker.check();
       expect(r.passed).toBe(false);
       expect(r.cliAvailable).toBe(false);
-      expect(r.errors.length).toBeGreaterThan(0);
+      expect(r.daemonRunning).toBe(false);
+      expect(r.errors).toHaveLength(1);
       expect(r.errors[0]).toContain("CLI not found");
+      expect(promisifiedMock).toHaveBeenCalledExactlyOnceWith("ws-ckpt", ["--version"], { timeout: 5000 });
     });
 
-    it("returns failed when CLI available but daemon not running", async () => {
+    it.each(probeFailures)("fails closed when status fails with $label", async ({ error }) => {
       promisifiedMock
-        .mockResolvedValueOnce({ stdout: "/usr/bin/ws-ckpt", stderr: "" }) // which
-        .mockRejectedValueOnce(new Error("connection refused")); // status
+        .mockResolvedValueOnce({ stdout: "ws-ckpt 0.1.0", stderr: "" })
+        .mockRejectedValueOnce(error);
       const checker = new EnvironmentChecker();
       const r = await checker.check();
       expect(r.passed).toBe(false);
@@ -56,15 +73,6 @@ describe("EnvironmentChecker", () => {
       expect(r.daemonRunning).toBe(false);
       expect(r.errors).toHaveLength(1);
       expect(r.errors[0]).toContain("daemon");
-    });
-
-    it("does not check daemon when CLI is missing", async () => {
-      promisifiedMock.mockRejectedValue(new Error("ENOENT"));
-      const checker = new EnvironmentChecker();
-      const r = await checker.check();
-      expect(r.daemonRunning).toBe(false);
-      // Only one call (the which check), no daemon check
-      expect(promisifiedMock).toHaveBeenCalledTimes(1);
     });
   });
 
