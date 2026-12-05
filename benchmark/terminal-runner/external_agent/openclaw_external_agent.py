@@ -639,7 +639,10 @@ class OpenClawExternalAgent(BaseAgent):
     def _collect_session_tokens(self, profile_dir: str, agent_id: str) -> dict[str, Any] | None:
         """Read OpenClaw session JSONL and extract per-round token usage."""
         sessions_dir = os.path.join(profile_dir, "agents", agent_id, "sessions")
-        jsonl_files = sorted(glob.glob(os.path.join(sessions_dir, "*.jsonl")))
+        jsonl_files = sorted(
+            path for path in glob.glob(os.path.join(sessions_dir, "*.jsonl"))
+            if not path.endswith(".trajectory.jsonl")
+        )
         if not jsonl_files:
             return None
 
