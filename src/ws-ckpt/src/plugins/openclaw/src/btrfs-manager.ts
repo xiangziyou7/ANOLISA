@@ -76,6 +76,10 @@ export class BtrfsManager {
 
   /** Current workspace path (set during {@link initialize}). */
   private workspacePath: string | null = null;
+  private workspaceGeneration = 0;
+  // Same-workspace setup supersedes older setup calls while active operations can still finish.
+  private setupGeneration = 0;
+  private cacheRevision = 0;
 
   /**
    * Create a new BtrfsManager.
@@ -103,16 +107,7 @@ export class BtrfsManager {
    * @returns `true` if the workspace is ready, `false` otherwise.
    */
   public async ensureWorkspace(workspacePath: string): Promise<boolean> {
-    // Check if already initialized
-    const status = await this.executor.status(workspacePath);
-    if (status.exitCode === 0) {
-      this.workspacePath = workspacePath;
-      // Fill store even if workspace already exists
-      await this.refreshSnapshotCache();
-      return true;
-    }
-    // Not yet initialized — run init
-    return this.initialize(workspacePath);
+    return this.setupWorkspace(workspacePath, true);
   }
 
   public updateConfig(config: PluginConfig): void {
@@ -128,26 +123,7 @@ export class BtrfsManager {
    * @returns `true` if initialization succeeded, `false` otherwise.
    */
   public async initialize(workspacePath: string): Promise<boolean> {
-    const output = await this.executor.init(workspacePath);
-    if (output.exitCode !== 0) {
-      // Already initialized is not an error — just use it
-      if (output.stderr.includes("AlreadyInitialized") || output.stderr.includes("already initialized")) {
-        this.workspacePath = workspacePath;
-        await this.refreshSnapshotCache();
-        return true;
-      }
-      console.error(
-        `[ws-ckpt] Failed to initialize workspace: ${output.stderr}`,
-      );
-      return false;
-    }
-
-    this.workspacePath = workspacePath;
-    console.log(`[ws-ckpt] Workspace initialized: ${workspacePath}`);
-
-    // Refresh the snapshot cache after init
-    await this.refreshSnapshotCache();
-    return true;
+    return this.setupWorkspace(workspacePath, false);
   }
 
   // -----------------------------------------------------------------------
@@ -174,6 +150,7 @@ export class BtrfsManager {
     }
 
     const snapshotId = options?.id ?? `snap-${Date.now()}`;
+    const generation = this.workspaceGeneration;
     try {
       const output = await this.executor.checkpoint(
         this.workspacePath,
@@ -210,7 +187,10 @@ export class BtrfsManager {
         metadata: parsedMetadata,
         createdAt: new Date().toISOString(),
       };
-      this.store.add(info);
+      if (generation === this.workspaceGeneration) {
+        this.store.add(info);
+        ++this.cacheRevision;
+      }
 
       return {
         success: true,
@@ -241,9 +221,11 @@ export class BtrfsManager {
     }
 
     const label = target || `ancestors=${numAncestors}`;
+    const workspacePath = this.workspacePath;
+    const generation = this.workspaceGeneration;
     try {
       const output = await this.executor.rollback(
-        this.workspacePath,
+        workspacePath,
         target,
         numAncestors,
         preview,
@@ -266,13 +248,7 @@ export class BtrfsManager {
       }
 
       // Rollback changes the workspace state; refresh snapshot cache from daemon
-      try {
-        const listOutput = await this.executor.list(this.workspacePath, "json");
-        if (listOutput.exitCode === 0) {
-          const parsed = this.parseSnapshotList(listOutput.stdout);
-          this.store.setAll(parsed);
-        }
-      } catch { /* ignore refresh errors */ }
+      await this.refreshSnapshotCache(workspacePath, generation);
 
       const desc = target ? `Rolled back to ${target}` : `Rolled back ${numAncestors} ancestor(s)`;
       return { success: true, target, message: `${desc}${extractTiming(output.stdout)}` };
@@ -292,8 +268,12 @@ export class BtrfsManager {
       return [];
     }
 
+    const generation = this.workspaceGeneration;
     try {
       const output = await this.executor.list(this.workspacePath, "json");
+      if (generation !== this.workspaceGeneration) {
+        throw new Error("Workspace changed while listing checkpoints. Retry with the intended workspace.");
+      }
 
       if (output.exitCode !== 0) {
         throw new Error(
@@ -302,7 +282,7 @@ export class BtrfsManager {
       }
 
       const parsed = this.parseSnapshotList(output.stdout);
-      this.store.setAll(parsed);
+      this.replaceSnapshotCache(parsed);
       return this.store.getAll();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -406,9 +386,11 @@ export class BtrfsManager {
     }
 
     const keepCount = keep ?? 20;
+    const workspacePath = this.workspacePath;
+    const generation = this.workspaceGeneration;
 
     try {
-      const output = await this.executor.cleanup(this.workspacePath, keepCount);
+      const output = await this.executor.cleanup(workspacePath, keepCount);
 
       if (output.exitCode !== 0) {
         return {
@@ -420,7 +402,7 @@ export class BtrfsManager {
       }
 
       // Refresh cache after cleanup
-      await this.refreshSnapshotCache();
+      await this.refreshSnapshotCache(workspacePath, generation);
 
       return {
         success: true,
@@ -461,20 +443,61 @@ export class BtrfsManager {
   // Private helpers
   // -----------------------------------------------------------------------
 
-  /**
-   * Refresh the local snapshot cache from the CLI.
-   */
-  private async refreshSnapshotCache(): Promise<void> {
-    if (!this.workspacePath) return;
+  private async setupWorkspace(workspacePath: string, checkStatus: boolean): Promise<boolean> {
+    const generation = ++this.setupGeneration;
+    if (this.workspacePath !== workspacePath) {
+      // Retire both before the first await so other operations cannot use the old workspace.
+      this.workspacePath = null;
+      this.replaceSnapshotCache([]);
+      ++this.workspaceGeneration;
+    }
 
+    if (checkStatus) {
+      const status = await this.executor.status(workspacePath);
+      if (generation !== this.setupGeneration) return false;
+      if (status.exitCode === 0) return this.activateWorkspace(workspacePath, generation);
+    }
+
+    const output = await this.executor.init(workspacePath);
+    if (generation !== this.setupGeneration) return false;
+    if (output.exitCode === 0) {
+      console.log(`[ws-ckpt] Workspace initialized: ${workspacePath}`);
+    } else if (!output.stderr.includes("AlreadyInitialized") && !output.stderr.includes("already initialized")) {
+      console.error(`[ws-ckpt] Failed to initialize workspace: ${output.stderr}`);
+      return false;
+    }
+    return this.activateWorkspace(workspacePath, generation);
+  }
+
+  private async activateWorkspace(workspacePath: string, generation: number): Promise<boolean> {
+    const cacheRevision = this.cacheRevision;
+    const snapshots = await this.fetchSnapshotCache(workspacePath);
+    if (generation !== this.setupGeneration) return false;
+    this.workspacePath = workspacePath;
+    // Same-workspace setup may overlap a tool that has already updated the cache.
+    if (snapshots && cacheRevision === this.cacheRevision) this.replaceSnapshotCache(snapshots);
+    return true;
+  }
+
+  private async refreshSnapshotCache(workspacePath: string, generation: number): Promise<void> {
+    if (generation !== this.workspaceGeneration) return;
+    const snapshots = await this.fetchSnapshotCache(workspacePath);
+    if (snapshots && generation === this.workspaceGeneration) this.replaceSnapshotCache(snapshots);
+  }
+
+  private replaceSnapshotCache(snapshots: SnapshotInfo[]): void {
+    this.store.setAll(snapshots);
+    ++this.cacheRevision;
+  }
+
+  private async fetchSnapshotCache(workspacePath: string): Promise<SnapshotInfo[] | undefined> {
     try {
-      const output = await this.executor.list(this.workspacePath, "json");
+      const output = await this.executor.list(workspacePath, "json");
       if (output.exitCode === 0) {
-        const parsed = this.parseSnapshotList(output.stdout);
-        this.store.setAll(parsed);
+        return this.parseSnapshotList(output.stdout);
       }
     } catch {
-      // Silently ignore — cache may be stale but that's acceptable
+      // Keep the existing cache if the list is unavailable or invalid.
     }
   }
 
