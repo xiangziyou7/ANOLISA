@@ -103,12 +103,22 @@ function collectRefs(doc: AtifDocument): SubagentTrajectoryRef[] {
   return refs;
 }
 
-function buildNode(doc: AtifDocument, path: string[], depth: number): TrajNode {
+function collectTrajectoryIds(doc: AtifDocument, ids: Set<string>): void {
+  if (doc.trajectory_id) ids.add(doc.trajectory_id);
+  for (const sub of subagentsOf(doc)) collectTrajectoryIds(sub, ids);
+}
+
+function buildNode(
+  doc: AtifDocument,
+  path: string[],
+  depth: number,
+  embeddedTrajectoryIds: ReadonlySet<string>,
+): TrajNode {
   const embedded = subagentsOf(doc);
   const usedSegments = new Set<string>();
   const children: TrajNode[] = embedded.map((sub, i) => {
     const key = allocateSegment(subagentKey(sub, i), usedSegments);
-    return buildNode(sub, [...path, key], depth + 1);
+    return buildNode(sub, [...path, key], depth + 1, embeddedTrajectoryIds);
   });
 
   // Refs that name a session but have no embedded document become external
@@ -123,7 +133,8 @@ function buildNode(doc: AtifDocument, path: string[], depth: number): TrajNode {
   for (const ref of collectRefs(doc)) {
     // Match `subagentKey` and `findNodeByRef`: an empty trajectory_id counts as absent.
     const refId = ref.trajectory_id || ref.session_id;
-    if (!refId || embeddedIds.has(refId)) continue;
+    const knownIds = ref.trajectory_id ? embeddedTrajectoryIds : embeddedIds;
+    if (!refId || knownIds.has(refId)) continue;
     if (!ref.session_id) continue;
     const existing = externalBySession.get(ref.session_id);
     if (existing) {
@@ -177,7 +188,9 @@ function shortLabel(id: string): string {
 /** Build the tree rooted at `doc`. Returns null when there are no subagents. */
 export function buildTrajectoryTree(doc: AtifDocument | null): TrajNode | null {
   if (!doc) return null;
-  const root = buildNode(doc, [], 0);
+  const embeddedTrajectoryIds = new Set<string>();
+  collectTrajectoryIds(doc, embeddedTrajectoryIds);
+  const root = buildNode(doc, [], 0, embeddedTrajectoryIds);
   return root.children.length > 0 ? root : null;
 }
 
@@ -222,6 +235,7 @@ export function findNodeByRef(root: TrajNode, ref: SubagentTrajectoryRef): TrajN
   if (!wanted) return null;
 
   const stack: TrajNode[] = [root];
+  let externalMatch: TrajNode | null = null;
   while (stack.length > 0) {
     const node = stack.pop()!;
     const last = node.path[node.path.length - 1];
@@ -230,10 +244,13 @@ export function findNodeByRef(root: TrajNode, ref: SubagentTrajectoryRef): TrajN
     const ids = ref.trajectory_id
       ? [node.doc?.trajectory_id, ...(node.externalTrajectoryIds ?? [])]
       : [last, node.doc?.session_id, node.externalSessionId];
-    if (ids.includes(wanted)) return node;
+    if (ids.includes(wanted)) {
+      if (node.doc) return node;
+      externalMatch ??= node;
+    }
     stack.push(...node.children);
   }
-  return null;
+  return externalMatch;
 }
 
 // ─── Layout ──────────────────────────────────────────────────────────────────

@@ -424,6 +424,48 @@ test('external subagent ref with explicit trajectory_id resolves via findNodeByR
   );
 });
 
+test('an external trajectory id can match an embedded session id', () => {
+  const externalRef = { trajectory_id: 'embedded-run', session_id: 'external-run' };
+  const embedded = document({ trajectory_id: 'embedded', session_id: 'embedded-run' });
+  const tree = buildTrajectoryTree(document({
+    subagent_trajectories: [embedded],
+    steps: [step({ observation: { results: [{ subagent_trajectory_ref: [externalRef] }] } })],
+  }));
+
+  assert.equal(tree.children.length, 2);
+  assert.equal(findNodeByRef(tree, externalRef).externalSessionId, 'external-run');
+  assert.equal(findNodeByRef(tree, { trajectory_id: 'embedded' }).doc, embedded);
+});
+
+test('an explicit reference to a nested embedded trajectory adds no placeholder', () => {
+  const nestedRef = { trajectory_id: 'nested', session_id: 'nested-run' };
+  const nested = document(nestedRef);
+  const tree = buildTrajectoryTree(document({
+    steps: [step({ observation: { results: [{ subagent_trajectory_ref: [nestedRef] }] } })],
+    subagent_trajectories: [document({
+      trajectory_id: 'child',
+      subagent_trajectories: [nested],
+    })],
+  }));
+
+  assert.equal(tree.children.length, 1);
+  assert.equal(findNodeByRef(tree, nestedRef), tree.children[0].children[0]);
+  assert.equal(findNodeByRef(tree, nestedRef).doc, nested);
+});
+
+test('a session-only reference prefers an embedded document over an external node', () => {
+  const externalRef = { trajectory_id: 'external', session_id: 'shared-run' };
+  const sessionRef = { session_id: 'shared-run' };
+  const embedded = document({ trajectory_id: 'embedded', ...sessionRef });
+  const tree = buildTrajectoryTree(document({
+    subagent_trajectories: [embedded],
+    steps: [step({ observation: { results: [{ subagent_trajectory_ref: [externalRef, sessionRef] }] } })],
+  }));
+
+  assert.equal(findNodeByRef(tree, externalRef).externalSessionId, 'shared-run');
+  assert.equal(findNodeByRef(tree, sessionRef).doc, embedded);
+});
+
 test('sibling embedded subagents sharing a run session_id keep distinct keys, edges, and paths', () => {
   const tree = buildTrajectoryTree(document({
     trajectory_id: 'parent',
