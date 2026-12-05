@@ -33,7 +33,7 @@ from .tools import TOOLS, check_ws_ckpt_available
 # Module-level state
 # ---------------------------------------------------------------------------
 
-_last_user_message: str = ""
+_last_user_messages: dict[str, str] = {}
 _msg_lock = threading.Lock()
 
 
@@ -117,9 +117,10 @@ def _on_pre_llm_call(
     **_: Any,
 ) -> None:
     """Capture the latest user message for use in on_session_end."""
-    global _last_user_message
+    if not isinstance(session_id, str) or not session_id:
+        return
     with _msg_lock:
-        _last_user_message = user_message
+        _last_user_messages[session_id] = user_message
 
 
 def _on_session_end(
@@ -129,6 +130,13 @@ def _on_session_end(
     **_: Any,
 ) -> None:
     """Handle on_session_end — create a checkpoint after the turn."""
+    session_id = session_id if isinstance(session_id, str) else ""
+    raw_message = ""
+    if session_id:
+        # Retrieve and clear this session's message before any early return.
+        with _msg_lock:
+            raw_message = _last_user_messages.pop(session_id, "")
+
     manager = get_manager()
 
     restored = manager.take_rollback_workspaces(session_id)
@@ -143,10 +151,6 @@ def _on_session_end(
                 return
         except ValueError as error:
             print(f"[ws-ckpt] Rollback suppression lookup failed: {error}", flush=True)
-
-    # Retrieve the user message captured by pre_llm_call
-    with _msg_lock:
-        raw_message = _last_user_message
 
     if isinstance(raw_message, str) and raw_message:
         truncated_message = raw_message[:MSG_TRUNCATE_LEN]

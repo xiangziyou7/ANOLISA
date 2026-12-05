@@ -1,11 +1,11 @@
 """Tests for hermes plugin __init__ module (hooks + register)."""
 
-import threading
-from unittest.mock import MagicMock, patch, PropertyMock
+from unittest.mock import MagicMock, PropertyMock, patch
 
-from hermes.config import HermesPluginConfig
+import pytest
+
 from hermes.checkpoint_manager import CheckpointManager, CheckpointResult, CommandOutput
-
+from hermes.config import HermesPluginConfig
 
 # ---------------------------------------------------------------------------
 # _cwd_inside_workspace
@@ -57,8 +57,9 @@ class TestCwdInsideWorkspaceReason:
 class TestOnPreLlmCall:
     def test_captures_message(self):
         import hermes as h
-        h._on_pre_llm_call(user_message="hello world")
-        assert h._last_user_message == "hello world"
+        with patch.dict(h._last_user_messages, clear=True):
+            h._on_pre_llm_call(user_message="hello world", session_id="capture")
+            assert h._last_user_messages == {"capture": "hello world"}
 
 
 # ---------------------------------------------------------------------------
@@ -91,13 +92,11 @@ class TestOnSessionEnd:
         mock_get_mgr.return_value = mgr
 
         import hermes as h
-        with h._msg_lock:
-            pass  # ensure lock is free
-        h._last_user_message = "x" * 200
-        h._on_session_end()
+        h._on_pre_llm_call(user_message="x" * 200, session_id="truncate")
+        h._on_session_end(session_id="truncate")
 
         call_kwargs = mgr.create_checkpoint.call_args[1]
-        assert len(call_kwargs["message"]) == 83  # 80 + "..."
+        assert call_kwargs["message"] == "x" * 80 + "..."
 
     @patch("hermes.get_manager")
     def test_empty_message_fallback(self, mock_get_mgr):
@@ -112,11 +111,85 @@ class TestOnSessionEnd:
         mock_get_mgr.return_value = mgr
 
         import hermes as h
-        h._last_user_message = ""
-        h._on_session_end()
+        h._on_pre_llm_call(user_message="", session_id="empty")
+        h._on_session_end(session_id="empty")
 
         call_kwargs = mgr.create_checkpoint.call_args[1]
         assert call_kwargs["message"] == "agent turn"
+
+    def test_interleaved_sessions_keep_isolated_checkpoint_messages(self) -> None:
+        import hermes as h
+
+        mgr = CheckpointManager(HermesPluginConfig(workspace="/ws", auto_checkpoint=True))
+        with (
+            patch.object(h, "get_manager", return_value=mgr),
+            patch.object(
+                mgr, "create_checkpoint", return_value=CheckpointResult(True, "ok")
+            ) as save,
+        ):
+            h._on_pre_llm_call("alpha task", "session-A")
+            h._on_pre_llm_call("beta task", "session-B")
+            h._on_session_end("session-A")
+            h._on_session_end("session-B")
+            h._on_session_end("session-A")
+
+        assert [call.kwargs["message"] for call in save.call_args_list] == [
+            "alpha task",
+            "beta task",
+            "agent turn",
+        ]
+
+    def test_skipped_checkpoint_clears_session_message(self) -> None:
+        import hermes as h
+
+        mgr = CheckpointManager(HermesPluginConfig(workspace="/ws", auto_checkpoint=False))
+        with (
+            patch.object(h, "get_manager", return_value=mgr),
+            patch.object(
+                mgr, "create_checkpoint", return_value=CheckpointResult(True, "ok")
+            ) as save,
+        ):
+            h._on_pre_llm_call("stale message", "skipped-session")
+            h._on_session_end("skipped-session")
+            save.assert_not_called()
+            mgr.set_auto_checkpoint(True)
+            h._on_session_end("skipped-session")
+
+        assert save.call_args.kwargs["message"] == "agent turn"
+
+    @pytest.mark.parametrize(
+        "hook_kwargs",
+        [
+            {},
+            {"session_id": ""},
+            {"session_id": None},
+            {"session_id": 123},
+            {"session_id": ["unhashable"]},
+        ],
+    )
+    def test_unattributed_turns_do_not_share_messages(
+        self, hook_kwargs: dict[str, object]
+    ) -> None:
+        import hermes as h
+
+        mgr = CheckpointManager(HermesPluginConfig(workspace="/ws", auto_checkpoint=True))
+        with (
+            patch.object(h, "get_manager", return_value=mgr),
+            patch.object(
+                mgr, "create_checkpoint", return_value=CheckpointResult(True, "ok")
+            ) as save,
+            patch.dict(h._last_user_messages, clear=True),
+        ):
+            h._on_pre_llm_call("first unattributed turn", **hook_kwargs)
+            h._on_pre_llm_call("second unattributed turn", **hook_kwargs)
+            assert h._last_user_messages == {}
+            h._on_session_end(**hook_kwargs)
+            h._on_session_end(**hook_kwargs)
+
+        assert [call.kwargs["message"] for call in save.call_args_list] == [
+            "agent turn",
+            "agent turn",
+        ]
 
 
 # ---------------------------------------------------------------------------
