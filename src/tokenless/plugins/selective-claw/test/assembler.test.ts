@@ -176,4 +176,44 @@ describe("Assembler", () => {
     expect(result.messages[0].content).toContain("Turn 2: New question summary");
     expect(result.messages.slice(1)).toEqual(messages.slice(3));
   });
+
+  it.each([
+    {
+      label: "a split pair",
+      content: "a".repeat(59) + "\u{20000}z",
+      preview: "a".repeat(59),
+    },
+    {
+      label: "a complete pair",
+      content: "a".repeat(58) + "\u{20000}z",
+      preview: "a".repeat(58) + "\u{20000}",
+    },
+    {
+      label: "a lone high surrogate at the limit",
+      content: "a".repeat(59) + "\uD840z",
+      preview: "a".repeat(59),
+    },
+    {
+      label: "a short message",
+      content: "hello \u{20000}",
+      preview: "hello \u{20000}",
+    },
+    { label: "a short unpaired surrogate", content: "\uD840", preview: "\uD840" },
+    { label: "an empty message", content: "", preview: "" },
+  ])(
+    "respects the UTF-16 preview limit with $label",
+    ({ content, preview }) => {
+      const result = assembler.assemble({
+        messages: [
+          { role: "user", content },
+          { role: "user", content: "next" },
+        ],
+        summaries: new Map(),
+        tokenBudget: 200,
+        freshTailTurns: 1,
+      });
+      const header = "[summary] Earlier conversation context:\nTurn 1: [no summary] ";
+      expect(result.messages[0].content).toBe(header + preview + "...");
+    },
+  );
 });

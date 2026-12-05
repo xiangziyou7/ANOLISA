@@ -130,7 +130,12 @@ export class Assembler {
       const preview = summary
         ? ""
         : turn.messages
-            .map((message) => extractText(message).slice(0, 60))
+            .map((message) => {
+              const preview = extractText(message).slice(0, 60);
+              return preview.length === 60
+                ? preview.replace(/[\uD800-\uDBFF]$/, "")
+                : preview;
+            })
             .join(" | ");
       const line = `Turn ${turn.turnSeq}: ${summary || `[no summary] ${preview}...`}`;
       const lineWeight = escapedContentWeight("\n" + line);
