@@ -104,19 +104,25 @@ def summarize_load(path: Path | None) -> dict[str, Any]:
         if metric == "http_req_duration" and latency["benchmark_latency"]:
             continue
         value = numeric(data.get("value"))
+        if value is None:
+            continue
         if (
-            metric == "benchmark_requests"
-            and value is not None
-            and value >= 0
-            and value.is_integer()
+            metric in (
+                "benchmark_requests",
+                "benchmark_http_success",
+                "benchmark_timeouts",
+            )
+            and (value < 0 or not value.is_integer())
         ):
+            continue
+        if metric == "benchmark_requests":
             result["requests"] += int(value)
             result["requests_observed"] = True
-        elif metric == "benchmark_http_success" and value is not None:
+        elif metric == "benchmark_http_success":
             result["http_success"] += int(value)
-        elif metric == "benchmark_timeouts" and value is not None:
+        elif metric == "benchmark_timeouts":
             result["timeouts"] += int(value)
-        elif metric in LOAD_METRICS and value is not None:
+        elif metric in LOAD_METRICS:
             latency[metric].append(value)
             if metric == "benchmark_latency":
                 latency["http_req_duration"].clear()

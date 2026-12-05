@@ -199,3 +199,31 @@ def test_h2load_without_a_request_or_throughput_measurement_is_unknown(
         log.write_text("" if shape == "empty" else "unrecognized summary\n", encoding="utf-8")
     summary, _ = run_report(tmp_path / "output", log=log, protocol="h2")
     assert summary["effective_qps"] is None
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize(
+    ("invalid_success", "invalid_timeout"),
+    [(-3, -1), (1.5, 1.5)],
+    ids=["negative", "fractional"],
+)
+def test_invalid_k6_success_and_timeout_points_are_ignored(
+    tmp_path: Path, compressed: bool, invalid_success: float, invalid_timeout: float
+) -> None:
+    load = write_points(
+        tmp_path / "load.jsonl",
+        [
+            point("benchmark_requests", 2),
+            point("benchmark_http_success", invalid_success),
+            point("benchmark_http_success", 1),
+            point("benchmark_timeouts", invalid_timeout),
+            point("benchmark_timeouts", 1),
+        ],
+        compressed,
+    )
+    summary, report = run_report(tmp_path / "output", load=load)
+    assert summary["sent_requests"] == 2
+    assert summary["timeout_rate"] == 0.5
+    assert summary["successful_http_requests"] == 1
+    assert summary["http_success_rate"] == 0.5
+    assert "| 2 | 1 | 1 | 1 |" in report
